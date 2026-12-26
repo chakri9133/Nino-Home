@@ -1,173 +1,194 @@
-# NiNO Home — ESP32-P4 Voice, Vision & Memory
+# NiNO Home
 
-NiNO is a smart-home demo built around the **ESP32-P4 Function EV Board**. The board handles camera streaming, wake-word capture, speaker playback, capacitive touch, servo motion, and animated OLED eyes. A **Python FastAPI server** on a PC runs face recognition, speech-to-text, LLM replies, persistent conversation memory, alarms, and TTS — then sends audio and eye-expression tags back to the board.
+**A voice, vision and memory companion robot built on the ESP32-P4.**
+
+NiNO listens for **"Ok Nino"**, recognizes who is in front of it, answers out loud, remembers past conversations, runs reminders, turns its head and shows emotions on two OLED eyes.
+
+The project has two parts that work together over your local network:
+
+| Part | Folder | Runs on | Responsible for |
+| --- | --- | --- | --- |
+| **Firmware** | [`main/`](main) | ESP32-P4 Function EV Board | Wake word, microphone, speaker, camera stream, eyes, servos, touch, Wi-Fi setup |
+| **Server** | [`server/`](server) | Windows or Linux PC | Face recognition, emotion, speech-to-text, LLM replies, memory, alarms, text-to-speech, web UI |
 
 ---
 
-## Table of contents
+## Contents
 
-- [Architecture](#architecture)
 - [Features](#features)
+- [How it works](#how-it-works)
 - [Hardware](#hardware)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
-- [PostgreSQL conversation memory](#postgresql-conversation-memory)
-- [Voice assistant](#voice-assistant)
-- [Face recognition](#face-recognition)
-- [Alarms](#alarms)
-- [Firmware: touch, servo & eyes](#firmware-touch-servo--eyes)
-- [Server setup](#server-setup)
-- [HTTP & WebSocket API](#http--websocket-api)
-- [Environment variables](#environment-variables)
+- [Using NiNO](#using-nino)
+- [Configuration](#configuration)
+- [Serial console](#serial-console)
+- [API reference](#api-reference)
 - [Repository layout](#repository-layout)
+- [Tests](#tests)
 - [Troubleshooting](#troubleshooting)
-- [Related docs](#related-docs)
+- [Security and privacy](#security-and-privacy)
+- [Documentation](#documentation)
 
 ---
-
-
-
-## Architecture
-
-```text
-ESP32-P4 (firmware)                         PC — FastAPI server
-─────────────────────                       ────────────────────
-BLE Wi‑Fi provision ──► NVS STA + boot WAVs
-UVC camera ──► GET /stream ───────────────► CameraStream + YuNet/SFace face ID
-Wake word + USB mic ──► WS /voice-query ───────► STT → LLM → TTS → WAV reply
-Speaker ◄──── POST /play_wav ◄───────────── greetings, alarms, voice replies
-OLED eyes ◄── X-Nino-Eye-Expression ◄────── happy / sad / surprised tags
-Servo ◄──── POST /servo/360 ◄────────────── voice-triggered 360° spin
-Touch / eyes ── onboard only
-
-                                            PostgreSQL (optional)
-                                            users, conversations,
-                                            memories, summaries
-```
-
-### Boot & Wi‑Fi audio cues
-
-| Condition | Clip | When |
-| --------- | ---- | ---- |
-| No Wi‑Fi credentials in NVS | `GO-APP.wav` | Soon after audio starts — use the phone app / BLE |
-| STA connects (new credentials or reconnect) | `WIFI.wav` | After IP / connect path |
-| First boot that finished BLE provisioning | `Hello-home.wav` | After `WIFI.wav` on that provisioned session |
-
-BLE advertising (**NINO - HOME**) starts early when unprovisioned so setup is available before UVC finishes. Details: [docs/WIFI_PROVISION.md](docs/WIFI_PROVISION.md).
-
-### Voice query flow
-
-1. User says **"Hi ESP"** — detected on the **USB 4-mic only** (GPIO header) via WakeNet. The ES8311 is **speaker playback only** (no onboard-mic fallback).
-2. Board plays **beep.wav** on the ES8311 speaker (preloaded at boot), then **VAD** captures speech.
-3. Captured audio is sent over **WebSocket** to the PC (`voice connect` / NVS / `X-Nino-Voice-Ws-Url` on `/play_wav`).
-4. Server transcribes audio (ElevenLabs Scribe or local Whisper).
-5. Camera resolves who is speaking from **live face recognition**.
-6. If memory is enabled, recent conversation history is loaded from PostgreSQL.
-7. Request is routed: volume / alarm / servo / identity / recap / general LLM.
-8. Reply is synthesized to 16 kHz WAV and streamed back over the WebSocket.
-9. Wake is re-armed while the reply plays; exchange is logged to PostgreSQL (when ready) and to `server/data/latency_log.json`.
-
-**VAD:** recording ends after **450 ms** of trailing silence once speech has started (`VAD_TRAILING_SILENCE_MS` in `voice_assist.c`).
-
----
-
-
 
 ## Features
 
-
-| Area              | What NiNO does                                                                                           |
-| ----------------- | -------------------------------------------------------------------------------------------------------- |
-| **Vision**        | YuNet detection + SFace 128-D embeddings; web UI registration                                            |
-| **Voice**         | USB 4-mic wake word only (GPIO 24/25); ElevenLabs or Whisper STT; Ollama (Qwen) replies; TTS             |
-| **Wi‑Fi**         | BLE GATT provisioning (`NINO - HOME`); NVS STA reconnect; `GO-APP` / `WIFI` / `Hello-home` boot cues     |
-| **Memory**        | PostgreSQL per-user conversation log; recap questions from recent history                                |
-| **Alarms**        | Voice-set reminders; medical (P0) with yes/no auto-listen; web UI ack/delete                             |
-| **Servo**         | Dynamixel AX head motion during TTS; ID2 full 360° via voice, HTTP, or CLI                               |
-| **Touch**         | QT2120 capacitive sensor — warning audio **preempts** server playback, then resumes                      |
-| **Eyes**          | Dual SSD1351 OLEDs — idle / listening / thinking / happy / sad / surprised / …                           |
-| **Observability** | `GET /api/status`, `GET /api/latency-log`, `server/data/latency_log.json`                                |
-
+| Area | What NiNO does |
+| --- | --- |
+| **Wake word** | On-device "Ok Nino" detection using a custom microWakeWord model |
+| **Conversation** | Speech-to-text, a local LLM through Ollama, spoken replies, and follow-up questions without repeating the wake word |
+| **Face recognition** | YuNet detection and SFace embeddings; enroll from the web page or by voice |
+| **Emotion** | AWS Rekognition, with an optional local model as fallback; shown on the eyes |
+| **Memory** | Optional PostgreSQL storage for conversations, long-term facts and daily summaries, per person |
+| **Alarms** | Set, list and cancel by voice; medical reminders repeat until acknowledged |
+| **Live information** | Weather for the robot's saved location, and football scores |
+| **Eyes** | Two OLED displays with idle, listening, thinking and emotion animations |
+| **Head motion** | Pan and tilt servos: motion during speech, on-board face tracking, 360° spin, record and play |
+| **Touch** | A touch warning interrupts speech, which then resumes where it stopped |
+| **Music** | HTTP-controlled audio streaming with play, pause, resume and stop |
+| **Setup** | Wi-Fi provisioning over Bluetooth LE, HTTP or the serial console |
+| **Multiple robots** | One server can discover and manage several robots on the same network |
 
 ---
 
+## How it works
 
+```mermaid
+flowchart LR
+    subgraph Robot["ESP32-P4 robot"]
+        MIC[Microphone] --> WAKE["Wake word: Ok Nino"]
+        WAKE --> REC[Record question]
+        CAM[USB camera] --> STREAM[MJPEG stream]
+        SPK[Speaker]
+        EYES[OLED eyes]
+        SERVO[Pan / tilt servos]
+    end
+
+    subgraph PC["PC server, port 8000"]
+        STT[Speech-to-text] --> ROUTE[Route or LLM]
+        ROUTE --> TTS[Text-to-speech]
+        VISION[Face + emotion]
+        VISION --> ROUTE
+        DB[(PostgreSQL, optional)] <--> ROUTE
+        ALARM[Alarms]
+        UI[Web UI]
+    end
+
+    REC -- "WAV over WebSocket" --> STT
+    TTS -- "JSON + WAV" --> SPK
+    TTS -- "expression" --> EYES
+    STREAM --> VISION
+    ALARM -- "POST /play_wav" --> SPK
+    ROUTE -- "POST /servo/360" --> SERVO
+```
+
+### A spoken question, step by step
+
+1. You say **"Ok Nino"**. Detection runs entirely on the board.
+2. The board beeps, and the eyes switch to *listening*.
+3. The board records until you stop talking, up to 10 seconds. The end-of-speech pause adapts between 500 and 1500 ms.
+4. The recording goes to the PC over a WebSocket, and the eyes switch to *thinking*.
+5. The PC identifies the person on camera and transcribes the question.
+6. The question goes to a matching route, such as volume, alarm, weather or recap. Anything else goes to the LLM.
+7. The PC sends back an eye expression and a WAV reply, which the board plays.
+8. After a conversational reply, the microphone reopens so you can continue without the wake word.
+
+More detail: [voice query flow](docs/VOICE_QUERY_FLOW.md), [firmware flow](docs/FIRMWARE_FLOW.md) and [server flow](docs/SERVER_FLOW.md).
+
+---
 
 ## Hardware
 
+| Component | Details |
+| --- | --- |
+| **Board** | ESP32-P4 Function EV Board with 16 MB flash and PSRAM; the on-board ESP32-C6 provides Wi-Fi and Bluetooth LE |
+| **USB hub** | Powered hub on **J18**, shared by the camera, microphone and servo adapter |
+| **Camera** | USB UVC webcam with MJPEG; the firmware targets 320×240 at 15 fps |
+| **Microphone** | Seeed ReSpeaker USB 4-mic; falls back to the on-board ES8311 microphone if it is not available |
+| **Speaker** | Connected to the board's ES8311 audio output |
+| **Servos** | 2 × ROBOTIS Dynamixel AX through a U2D2 adapter: **ID 1 = tilt**, **ID 2 = pan**, 1 Mbps |
+| **Eyes** | 2 × Waveshare 1.27" SSD1351 OLED, 128×96 |
+| **Touch** | QT2120 capacitive sensor, I2C address `0x1C` |
+| **Button** | Momentary push button to GND |
 
-| Component     | Details                                                                                            |
-| ------------- | -------------------------------------------------------------------------------------------------- |
-| **Board**     | ESP32-P4 Function EV Board (16 MB flash recommended)                                               |
-| **Camera**    | USB UVC webcam on **J18** host hub (320×240 MJPEG stream)                                          |
-| **USB mic**   | **Seeed ReSpeaker 4-mic** (2886:0018) on **GPIO header** — 5V, GND, **D− GPIO 24**, **D+ GPIO 25** |
-| **Servos**    | ROBOTIS Dynamixel AX — ID **1** tilt, ID **2** pan — via **U2D2** on J18 hub                       |
-| **Touch**     | QT2120 on I2C — **SDA GPIO 7**, **SCL GPIO 8**, address `0x1C` (optional)                          |
-| **Eyes**      | 2× Waveshare 1.27" SSD1351 OLED (128×96) — CLK 23, DIN 22, DC 21, RST 20, CS 26/27                 |
-| **Audio out** | ES8311 codec + speaker — **playback only** (beep, TTS, touch WAV)                                  |
-| **Network**   | ESP and PC on the same LAN                                                                         |
-| **LLM host**  | PC with Ollama (`qwen2.5:1.5b` default)                                                            |
+### Pin map
 
+| Function | GPIO |
+| --- | --- |
+| OLED clock (shared) | 23 |
+| OLED data (shared) | 22 |
+| OLED DC (shared) | 21 |
+| OLED reset (shared) | 20 |
+| OLED chip select, left / right eye | 32 / 33 |
+| Touch I2C, SDA / SCL | 7 / 8 |
+| Push button (active low) | 48 |
 
-> **Dual USB host:** J18 (HS) = camera + U2D2; GPIO 24/25 (FS) = 4-mic. One `usb_host_install()` with `BIT0 | BIT1`. See [docs/USB-4MIC-INTEGRATION.md](docs/USB-4MIC-INTEGRATION.md).
+> [!WARNING]
+> Do not connect buttons to GPIO 7, 8, 9–13 or 53. The board uses them for I2C, audio and the speaker amplifier.
 
-> U2D2 and the UVC camera share the J18 USB hub. Servo scan may log `ESP_ERR_INVALID_STATE` while the camera is enumerating — normal if U2D2 is unplugged.
+<details>
+<summary><b>Optional: connect the USB microphone to the GPIO header</b></summary>
+
+The microphone uses the J18 hub by default. To use the 40-pin header instead, run `idf.py menuconfig`, open **USB-4-Mic** and enable **USB mic on GPIO header**. The default pins are D− = GPIO 24 and D+ = GPIO 25, plus 5V and GND.
+
+See [USB 4-mic integration](docs/USB-4MIC-INTEGRATION.md) for wiring.
+
+</details>
 
 ---
-
-
 
 ## Requirements
 
+**Firmware**
 
+- [ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/latest/esp32p4/get-started/) **5.5 or newer** (the lock file uses 5.5.2)
+- Internet access for the first build, which downloads the managed components
 
-### Firmware
+**Server**
 
-- ESP-IDF **5.5+**
-- Target: **esp32p4**
+- Python **3.10 or newer**
+- [Ollama](https://ollama.com) with the `qwen2.5:1.5b` model
+- The robot and PC on the same local network
 
+**Optional services**
 
-
-### Server
-
-- Python **3.10+**
-- **Windows** or **Linux** (Ubuntu / NVIDIA DGX tested)
-- [Ollama](https://ollama.com) for voice + alarm NLP replies
-- See `[server/requirements.txt](server/requirements.txt)` — includes `tensorflow`, `opencv-contrib-python`, `fastapi`, `faster-whisper`, `onnxruntime`, `psycopg2-binary`
-- **PostgreSQL** (optional, for conversation memory)
-- **TTS** — one of: ElevenLabs API key, Windows SAPI, or Linux espeak-ng
-
-Full server documentation: **[server/README.md](server/README.md)**
+| Service | Used for | Without it |
+| --- | --- | --- |
+| ElevenLabs API key | Cloud speech-to-text and text-to-speech | Local Whisper, and Piper, Windows SAPI or espeak-ng |
+| PostgreSQL | Conversation memory and summaries | Voice still works, but without long-term memory |
+| AWS credentials | Emotion recognition with Rekognition | The local model is used if its weights are installed |
+| API-Football key | Live football scores | Live scores are unavailable |
 
 ---
 
-
-
 ## Quick start
 
+### 1. Clone the repository
 
+```bash
+git clone https://github.com/chakri9133/Nino-Home.git
+cd Nino-Home
+```
 
-### 1. Build and flash firmware
+> [!TIP]
+> On Windows, clone into a short path such as `C:\esp\Nino-Home`. Long paths can break ESP-IDF builds.
 
-From the project root in an ESP-IDF shell:
+### 2. Build and flash the firmware
+
+Open an ESP-IDF terminal in the project folder:
 
 ```bash
 idf.py set-target esp32p4
 idf.py build
-idf.py flash monitor
+idf.py -p PORT flash monitor
 ```
 
+Replace `PORT` with your serial port, such as `COM5` or `/dev/ttyUSB0`. Press `Ctrl+]` to leave the monitor.
 
+### 3. Connect the robot to Wi-Fi
 
-### 2. Connect Wi-Fi
-
-**Preferred — BLE (phone app):**
-
-1. Power the board with **no** saved Wi‑Fi in NVS → you should hear **`GO-APP.wav`** and see BLE **NINO - HOME**.
-2. Write SSID / password / apply via the GATT service (see [docs/WIFI_PROVISION.md](docs/WIFI_PROVISION.md)).
-3. On connect you should hear **`WIFI.wav`**, then **`Hello-home.wav`** on that first provisioned session.
-
-**Serial console (alternative):**
+**With the serial console:**
 
 ```text
 wifi mode sta
@@ -175,452 +196,425 @@ wifi connect <SSID> <PASSWORD>
 wifi status
 ```
 
-After Wi-Fi is connected, mDNS discovery is available:
+If a name or password contains spaces, put it in double quotes.
 
-- `NINO-HOME.local`
-- service `_nino._tcp` on port `443`
+**With Bluetooth LE:** a robot with no saved network plays a setup prompt and advertises as **NINO - HOME**. Send the network details from the companion app or any GATT client, as described in [Wi-Fi provisioning](docs/WIFI_PROVISION.md).
 
+Note the robot's IP address from `wifi status`. You need it in step 5.
 
+### 4. Install the server
 
-### 3. Set up the Python server
+**Windows (PowerShell):**
+
+```powershell
+cd server
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+ollama pull qwen2.5:1.5b
+```
+
+**Linux:**
 
 ```bash
 cd server
 python3 -m venv .venv
-source .venv/bin/activate          # Windows: .\.venv\Scripts\Activate.ps1
+source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env               # edit DATABASE_URL, ESP URLs, API keys
+cp .env.example .env
+ollama pull qwen2.5:1.5b
 ```
 
-**Optional — PostgreSQL memory (recommended):**
+Edit `server/.env` with your own settings. See [Configuration](#configuration).
+
+### 5. Run the server
+
+From the `server` folder, with the virtual environment active:
 
 ```bash
-bash scripts/init_memory_db.sh
+python app.py --camera-source http://<ROBOT_IP>/stream --esp-play-wav-url http://<ROBOT_IP>/play_wav
 ```
 
-**Linux — start GPU Ollama (once per boot):**
+Open **<http://localhost:8000>**. You should see the live camera picture.
 
-```bash
-bash scripts/start_ollama_gpu.sh
-```
+The server also searches the network for robots using mDNS and UDP, so later runs may work with just `python app.py`.
 
-**Run the server** (replace `<ESP_IP>`):
+### 6. Connect voice
 
-```bash
-python app.py --host 0.0.0.0 --port 8000 \
-  --camera-source http://<ESP_IP>/stream \
-  --esp-play-wav-url http://<ESP_IP>/play_wav \
-  --database-url "postgresql://nino:nino@127.0.0.1:5432/nino_memory"
-```
-
-Open the web UI at **[http://localhost:8000](http://localhost:8000)** — register faces, watch the live feed, and manage alarms.
-
-### 4. Connect voice on the ESP console
-
-WakeNet stays off until a voice WebSocket URL is set. Use the PC’s **LAN IP** (where `python app.py` runs), not the board’s IP:
+In the robot's serial console, enter the **PC's** LAN address, not the robot's:
 
 ```text
 voice connect <PC_IP> 8000
-voice wake on
 voice status
 ```
 
-`voice status` should show a non-empty `voice url` and USB mic streaming (`addr=… iface=2`, `rx_chunks` increasing, `peak` when you speak).
+Say **"Ok Nino"**, wait for the beep, then ask a question.
 
-Say **"Hi ESP"** — you should hear a **beep**, then speak your question. Eyes animate: **listening** → **thinking** → reply expression → **idle**.
+### 7. Optional: enable memory
 
-The URL is saved to NVS. The server can also push it via the `X-Nino-Voice-Ws-Url` header on `POST /play_wav`.
-
----
-
-
-
-## PostgreSQL conversation memory
-
-When `DATABASE_URL` is set, NiNO persists conversation history per recognized user.
-
-### Database setup
+On Linux, with PostgreSQL installed:
 
 ```bash
 cd server
 bash scripts/init_memory_db.sh
 ```
 
-Creates database `nino_memory`, user `nino`, and applies `scripts/memory_schema.sql`.
+On Windows, create a database and user yourself, then apply the schema:
 
-### Schema
-
-
-| Table           | Purpose                                                            |
-| --------------- | ------------------------------------------------------------------ |
-| `users`         | One row per recognized person (`face_id`, `name`, first/last seen) |
-| `conversations` | Every logged Q&A (`user_text`, `assistant_text`, timestamp)        |
-| `memories`      | Long-term facts (Phase B — requires `MEMORY_EXTRACTION=1`)         |
-| `summaries`     | Daily rollups (Phase C — requires `MEMORY_SUMMARY_CRON=1`)         |
-
-
-
-
-### How it works
-
-1. Face recognition identifies you (e.g. **Chakri** → `face_id: chakri`).
-2. Before each voice reply, the server loads your last **10** conversations (configurable).
-3. After a successful reply, the exchange is queued for insert into `conversations`.
-4. Recap questions use the LLM with a filtered context window from recent turns.
-5. Recap is live-face gated: without a currently recognized face, personal context is not retrieved.
-
-
-
-### Check memory status
-
-```bash
-curl -s http://localhost:8000/api/status | python3 -m json.tool
+```powershell
+psql "<DATABASE_URL>" -f scripts/memory_schema.sql
 ```
 
-Look for `"memory": { "ready": true, ... }`.
+Set `DATABASE_URL` in `server/.env` and restart the server. `http://localhost:8000/api/status` should then report the memory service as ready.
 
 ---
 
+## Using NiNO
 
+### Things to say
 
-## Voice assistant
+| Say | Result |
+| --- | --- |
+| "What's the weather?" | Current conditions for the robot's saved location |
+| "Remind me to take my medicine at 8 PM" | Creates a medical reminder that needs a yes or no |
+| "Set the volume to 60" | Changes the speaker volume |
+| "Who am I?" | Answers using live face recognition |
+| "What did we talk about?" | Recaps your earlier conversations (needs memory and a recognized face) |
+| "Do a 360" | Spins the head |
+| "Tell me a joke" | Tells a joke |
+| "Goodbye" | Ends the conversation |
 
+More examples: [test questions](docs/TEST_QUESTIONS.md).
 
+### Enroll a face
 
-### On-device voice path (firmware)
+- **Web page:** enter a name at <http://localhost:8000>, look at the camera and register.
+- **By voice:** when an unknown face stays in view for about three seconds, NiNO asks for a name and captures the samples. See [voice face registration](docs/VOICE_FACE_REGISTRATION.md).
 
+### Web pages
 
-| Stage     | Module                                | Notes                                                                          |
-| --------- | ------------------------------------- | ------------------------------------------------------------------------------ |
-| Capture   | `usb_mic.c` + `mic_input.c`           | ReSpeaker UAC only; iface **2**, ch **0**, 16 kHz mono; no ES8311 mic fallback |
-| Wake word | `voice_wake.cpp`                      | WakeNet **"Hi ESP"**; skipped when mic unavailable or voice URL unset          |
-| Chime     | `voice_assist.c` + `audio_playback.c` | `beep.wav` preloaded + ES8311 warmed at boot                                   |
-| VAD       | `voice_assist.c`                      | Energy VAD; **450 ms** trailing silence to end clip                            |
-| Server    | `voice_ws_client.c`                   | Binary WAV in/out over WebSocket; wake re-armed before reply finishes          |
+| Address | Purpose |
+| --- | --- |
+| `http://localhost:8000` | Live camera, robot selection, face registration, alarms and status |
+| `http://localhost:8000/actions` | Record, edit and play servo motions |
 
+### Push button
 
-Full wiring, boot flow, and troubleshooting: **[docs/USB-4MIC-INTEGRATION.md](docs/USB-4MIC-INTEGRATION.md)**
+| Press | Action |
+| --- | --- |
+| Double press | Plays the demo clip |
+| Triple press | **Erases the saved Wi-Fi details** and starts Bluetooth setup |
 
-### Speech-to-text (STT)
+### Startup sounds
 
-
-| Provider              | When used                                | Typical latency |
-| --------------------- | ---------------------------------------- | --------------- |
-| **ElevenLabs Scribe** | Default when `ELEVENLABS_API_KEY` is set | ~1–2 s          |
-| **faster-whisper**    | Fallback or `--stt-provider whisper`     | 6–30 s on CPU   |
-
-
-Force provider: `--stt-provider elevenlabs|whisper`
-
-### LLM (Ollama)
-
-- Default model: `qwen2.5:1.5b`
-- Linux auto-prefers GPU Ollama on `127.0.0.1:11435` over CPU snap on `:11434`
-- Override: `--ollama-url`, `--ollama-model`
-
-
-
-### Text-to-speech (TTS)
-
-
-| Provider     | Platform | When used                  |
-| ------------ | -------- | -------------------------- |
-| `elevenlabs` | Any      | Default when API key set   |
-| `sapi`       | Windows  | Local fallback             |
-| `local`      | Linux    | espeak-ng `en+f3` fallback |
-
-
-
-
-### Voice routing
-
-
-| Path           | Trigger                           | Behavior                            |
-| -------------- | --------------------------------- | ----------------------------------- |
-| `alarm`        | Set/list/cancel alarm phrases     | Alarm voice handler                 |
-| `servo_360`    | "Make a 360", "spin 360", …       | Fixed TTS → `POST /servo/360`       |
-| `recap`        | "What did we talk about?", …      | LLM recap from PostgreSQL           |
-| `identity_llm` | "Who am I?", "What's my name?", … | Ollama + live camera identity       |
-| `llm`          | Everything else                   | Ollama with optional memory context |
-
+| Situation | Clip |
+| --- | --- |
+| No saved network | `NiNO-Home_Wifi.wav` (setup prompt) |
+| Connected to Wi-Fi | `WIFI.wav`, then `Hello-home.wav` |
+| Could not join the network | `Wifi_Unable.wav` |
 
 ---
 
+## Configuration
 
+Settings are applied in this order, with the first one found taking priority:
 
-## Face recognition
+1. Command-line options. Run `python app.py --help` for the full list.
+2. Environment variables and `server/.env`
+3. `server/server_config.json` (optional)
 
-- **Detector:** YuNet (auto-download to `server/data/models/`)
-- **Recognizer:** SFace 128-D embeddings (cosine similarity)
-- **Storage:** `server/data/faces/*.jpg` + `server/data/face_embeddings.json`
-- **Threshold:** `FACE_MATCH_THRESHOLD` (default **0.42** — higher = stricter)
-- **Session hold:** primary viewer remembered ~90 s across brief gaps
-- **Registration:** web UI at `http://localhost:8000` — samples encode instantly
-- **Voice registration (automatic):** unknown face ~3 s → bot asks for name → USB mic after beep → capture — see [docs/VOICE_FACE_REGISTRATION.md](docs/VOICE_FACE_REGISTRATION.md)
+### Common settings
 
----
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CAMERA_SOURCE` | `auto` | Robot stream URL or a local camera number |
+| `ESP_PLAY_WAV_URL` | Derived from the camera URL | Where spoken audio is sent |
+| `CAMERA_ROTATION` | None | `cw90`, `ccw90` or `180` |
+| `VOICE_WS_URL` | Detected | Voice address the server gives the robot |
+| `NINO_SERVER_LAN_HOST` | Detected | The PC's LAN address, if detection picks the wrong one |
+| `OLLAMA_URL` | `auto` | Ollama endpoint; `auto` prefers a GPU instance on port 11435 |
+| `OLLAMA_MODEL` | `qwen2.5:1.5b` | Language model |
+| `ELEVENLABS_API_KEY` | None | Enables cloud speech |
+| `STT_PROVIDER` | Automatic | `elevenlabs` or `whisper` |
+| `TTS_PROVIDER` | Automatic | `elevenlabs`, `piper`, `sapi` or `local` |
+| `DATABASE_URL` | None | PostgreSQL address; enables memory |
+| `MEMORY_SUMMARY_CRON` | `0` | Set to `1` for daily conversation summaries |
+| `EMOTION_BACKEND` | `auto` | `auto`, `aws` or `local` |
+| `FACE_MATCH_THRESHOLD` | `0.44` | Higher is stricter |
+| `FACE_REG_ENABLED` | `1` | Ask unknown people for their name |
+| `VOICE_CONTINUE_LISTEN` | `1` | Reopen the microphone after a reply |
+| `FOOTBALL_API_KEY` | None | Live football scores |
+| `NINO_DISCOVERY_ENABLED` | `1` | Find robots on the network |
 
+[`server/.env.example`](server/.env.example) and the [server guide](server/README.md) cover the remaining settings.
 
+### Files you need to add yourself
 
-## Alarms
+These are not in the repository because they are large or private:
 
-- Voice parsing via regex + **Ollama NLP fallback** (`ALARM_NLP_FALLBACK=1`)
-- Persists to `server/data/alarms.json`
-- **Normal alarms:** TTS + beep → ESP `/play_wav`
-- **Medical (P0):** TTS only; repeats every 3 min until confirmed; board auto-listens for yes/no
-- Web UI: view, ack, delete at `http://localhost:8000`
+| File | Needed for |
+| --- | --- |
+| `server/.env` | Your settings and API keys; copy it from `.env.example` |
+| `server/models/*.onnx` | Piper speech; download steps are in the [server guide](server/README.md#piper-local-tts-fallback) |
+| `server/emotion-aws-local/drgm_convnextv2l_fer7/model.safetensors` | Local emotion model; see [emotion integration](docs/SERVER_INTEGRATION.md) |
 
-Full details: **[docs/ALARM.md](docs/ALARM.md)**
+The YuNet and SFace face models are included. Other files in `server/data/`, such as registered faces and logs, are created while the server runs.
 
----
+### Multiple robots
 
+Give each robot its own ID from its serial console:
 
-
-## Firmware: touch, servo & eyes
-
-
-
-### Touch-priority audio
-
-Touch clips (`PDTM.wav`) **pause** in-progress server WAV, play the warning, then **resume** from the saved offset.
-
-### Servo 360
-
-- **ID2 (pan)** full rotation: 512 → 0 → 1023 → 512
-- Triggers: serial `360`, `POST /servo/360`, voice via server
-
-Details: **[docs/SERVO.md](docs/SERVO.md)**
-
-### OLED eyes
-
-
-| State                       | When                                      |
-| --------------------------- | ----------------------------------------- |
-| **Idle**                    | Boot, after reply finishes                |
-| **Listening**               | Wake word through end of user speech      |
-| **Thinking**                | Audio sent to server until reply received |
-| **happy / sad / surprised** | Voice reply text (`eye_expression.py`)    |
-
-
-Serial test: `eye idle` / `eye listening` / `eye thinking`
-
-Serial dinner test: `dinner` — plays `schedule_dinnner.wav` with L/R/U/D head motion.
-
-### Key firmware files
-
-
-| File                     | Role                                                              |
-| ------------------------ | ----------------------------------------------------------------- |
-| `main/main.c`            | UVC, dual USB host, Wi-Fi, boot WAVs, HTTP server, voice console  |
-| `main/wifi_prov_ble.c`   | BLE GATT Wi‑Fi provisioning (ESP-Hosted + NimBLE)                 |
-| `main/usb_mic.c`         | USB 4-mic UAC on GPIO 24/25; deferred close on disconnect         |
-| `main/mic_input.c`       | Mic façade — USB 4-mic only                                       |
-| `main/voice_wake.cpp`    | WakeNet feed/fetch, post-wake beep + query task                   |
-| `main/voice_assist.c`    | VAD, beep cache, medical ack listen                               |
-| `main/voice_ws_client.c` | WebSocket to PC                                                   |
-| `main/audio_playback.c`  | ES8311 speaker (playback only)                                    |
-| `main/audio_queue.c`     | Priority / touch queues (boot clips can preempt)                  |
-| `main/servo_dxl.c`       | Dynamixel + 360 spin                                              |
-| `main/nino_eye.c`        | Eye animation engine                                              |
-| `main/ssd1351.c`         | Dual OLED SPI driver                                              |
-
-
----
-
-
-
-## Server setup
-
-See **[server/README.md](server/README.md)** for module map, configuration, and tests.
-
-### Configuration precedence
-
-1. CLI flags (`python app.py --…`)
-2. Environment variables / `server/.env`
-3. `server/server_config.json` (optional — keep API keys out of git)
-
-
-
-### Run example
-
-```bash
-cd server
-source .venv/bin/activate
-python app.py \
-  --camera-source http://192.168.0.96/stream \
-  --esp-play-wav-url http://192.168.0.96/play_wav \
-  --database-url "$DATABASE_URL"
+```text
+device id nino-01
 ```
 
----
-
-
-
-## HTTP & WebSocket API
-
-
-
-### ESP firmware
-
-
-| Method | Path            | Description                                                                  |
-| ------ | --------------- | ---------------------------------------------------------------------------- |
-| GET    | `/stream`       | MJPEG live stream                                                            |
-| GET    | `/snapshot.jpg` | Single JPEG frame                                                            |
-| POST   | `/play_wav`     | Queue WAV playback (+ optional `X-Nino-Eye-Expression`, `X-Nino-Prompt-Ack`) |
-| POST   | `/servo/360`    | ID2 full rotation                                                            |
-
-
-
-
-### Python server
-
-
-| Method | Path                        | Description                             |
-| ------ | --------------------------- | --------------------------------------- |
-| GET    | `/`                         | Web UI (faces, alarms)                  |
-| GET    | `/video_feed`               | Annotated MJPEG with face boxes         |
-| GET    | `/api/status`               | Camera, faces, TTS, LLM, alarms, memory |
-| GET    | `/api/latency-log?limit=50` | Recent voice timing events              |
-| GET    | `/api/memory/stats`         | PostgreSQL row counts                   |
-| GET    | `/api/alarms`               | List alarms                             |
-| POST   | `/api/alarms/{id}/ack`      | Medical yes/no ack                      |
-| DELETE | `/api/alarms`               | Cancel all                              |
-| DELETE | `/api/alarms/{id}`          | Cancel one                              |
-| POST   | `/api/register`             | Register face samples                   |
-| POST   | `/api/retrain`              | Re-encode stored face crops             |
-| POST   | `/api/camera`               | Change camera source                    |
-| WS     | `/voice-query`, `/ws/voice` | Voice assistant (16 kHz WAV in/out)     |
-
-
-> `POST /play_wav` and `POST /servo/360` on the ESP have no authentication — use on a trusted LAN only.
+The server discovers robots on the local network, and you can choose the active one on the web page. To list robots by hand, copy [`server/data/devices.example.json`](server/data/devices.example.json) to `server/data/devices.json`. The server rebuilds its device list from discovery at startup, so robots that do not answer may be removed. See [multiple robots](docs/multires.md).
 
 ---
 
+## Serial console
 
-
-## Environment variables
-
-
-
-### Core server
-
-
-| Variable             | Default        | Purpose                                          |
-| -------------------- | -------------- | ------------------------------------------------ |
-| `DATABASE_URL`       | —              | PostgreSQL URL for conversation memory           |
-| `ESP_PLAY_WAV_URL`   | CLI / config   | TTS, alarms; derives servo host                  |
-| `OLLAMA_URL`         | `auto`         | Ollama API; `auto` prefers GPU `:11435` on Linux |
-| `OLLAMA_MODEL`       | `qwen2.5:1.5b` | LLM model name                                   |
-| `ELEVENLABS_API_KEY` | —              | Cloud STT/TTS                                    |
-| `STT_PROVIDER`       | auto           | `elevenlabs` or `whisper`                        |
-| `TTS_PROVIDER`       | auto           | `elevenlabs`, `sapi`, or `local`                 |
-
+| Command | Action |
+| --- | --- |
+| `wifi mode <ap\|sta\|both>` | Set the Wi-Fi mode |
+| `wifi connect <ssid> [password]` | Save the network and connect |
+| `wifi disconnect` / `wifi status` | Disconnect, or show the connection |
+| `voice connect <PC_IP> [port]` | Save and lock the server address |
+| `voice unlock` | Let the server update the address automatically |
+| `voice wake <on\|off>` | Turn the wake word on or off |
+| `voice status` | Show wake word, microphone and server address |
+| `device id [id]` | Show or set the robot ID |
+| `speaker volume [0-100]` | Show or set the volume |
+| `eye <name>` | Show an expression, such as `idle`, `happy` or `thinking` |
+| `track <on\|off\|status>` | Control on-board face tracking |
+| `servo status` | Show the servo state |
+| `servo 360` or `360` | Spin the head |
+| `dinner` / `bday` | Play a demo clip with head motion |
+| `cpu_dump` | Show CPU use by task |
 
 ---
 
+## API reference
 
+### Robot (port 80)
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/` | Information page |
+| GET | `/stream` | Live MJPEG video |
+| GET | `/snapshot.jpg` | One camera frame |
+| GET | `/status` | Robot status as JSON |
+| GET | `/ws/status` | Status over WebSocket |
+| POST | `/play_wav` | Play a WAV file, up to 384 KB |
+| POST | `/eye/expression` | Set the eyes: `{"expression": "happy"}` |
+| GET, POST | `/speaker/volume` | Read or set the volume: `{"volume": 60}` |
+| GET, POST | `/face/track` | Read or set face tracking: `{"enabled": true}` |
+| POST | `/servo/360` | Spin the head |
+| GET | `/servo/position` | Read the servo positions |
+| POST | `/servo/record`, `/servo/goal`, `/servo/play` | Record, move and play motions |
+| POST | `/music/play` | Stream music: `{"url": "http://..."}` |
+| POST | `/music/pause`, `/music/resume`, `/music/stop` | Control music |
+| GET | `/music/status` | Music state |
+| WS | `/ws/audio-stream` | Push live audio to the speaker |
+| POST | `/demo` | Play the demo clip: `{"play": true}` |
+| GET, POST | `/device/name` | Read or set the display name |
+| POST | `/api/wifi/config` | Save Wi-Fi details |
+| GET | `/api/wifi/status` | Wi-Fi setup state |
+
+The robot also advertises the mDNS service `_nino._tcp` on port 80. Its host name comes from its device ID, for example `nino-01.local`.
+
+<details>
+<summary><b>Optional headers for <code>POST /play_wav</code></b></summary>
+
+| Header | Purpose |
+| --- | --- |
+| `X-Nino-Eye-Expression` | Expression to show during playback |
+| `X-Nino-Prompt-Ack` | `1` opens the microphone after playback |
+| `X-Nino-Prompt-Ack-Chime` | `0` skips the beep before listening |
+| `X-Nino-Voice-Ws-Url` | Server voice address for the robot to use |
+
+</details>
+
+### Server (port 8000)
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/`, `/actions` | Web pages |
+| GET | `/video_feed`, `/snapshot.jpg` | Annotated video, or a single frame |
+| GET | `/api/status` | Full system status |
+| GET | `/api/latency-log` | Voice timing history |
+| GET | `/api/memory/stats` | Memory row counts |
+| GET | `/api/weather` | Weather for a robot's location |
+| POST | `/api/register`, `/api/retrain` | Register a face, or rebuild from saved samples |
+| POST | `/api/camera`, `/api/camera/orientation` | Change the camera source or rotation |
+| GET, DELETE | `/api/alarms` | List or cancel all alarms |
+| DELETE | `/api/alarms/{alarm_id}` | Cancel one alarm |
+| POST | `/api/alarms/{alarm_id}/ack` | Answer a medical reminder: `{"response": "yes"}` |
+| GET | `/api/devices` | List robots |
+| POST | `/api/devices/discover` | Search for robots |
+| POST | `/api/device` | Choose the active robot |
+| POST | `/api/devices/{device_id}/location` | Save a robot's location for weather |
+| POST | `/api/devices/{device_id}/network` | Save a robot's Wi-Fi details |
+| GET | `/api/servo/position` | Read the servo positions |
+| POST | `/api/servo/record`, `/api/servo/goal`, `/api/servo/play` | Forward motion commands to the robot |
+| WS | `/voice-query`, `/ws/voice` | Voice conversation |
+
+With the server running, interactive API documentation is at <http://localhost:8000/docs>.
+
+---
 
 ## Repository layout
 
 ```text
-.
-├── main/                    ESP-IDF firmware (camera, audio, eyes, servo, voice WS)
-├── server/                  Python FastAPI server — see server/README.md
-│   ├── app.py               HTTP/WS entry point
-│   ├── face_service.py      YuNet + SFace
-│   ├── llm_service.py       Ollama voice replies
-│   ├── tts_service.py       TTS + ESP playback
-│   ├── data/models/         YuNet, SFace, …
-│   └── scripts/             DB init, Ollama GPU helpers
-├── docs/                    Design docs, alarm/servo/wifi guides
-├── tools/                   Build helpers
-└── README.md                This file
+Nino-Home/
+├── main/                      ESP32-P4 firmware
+│   ├── main.c                 Startup, Wi-Fi, camera, HTTP API, console
+│   ├── voice_wake.cpp         Wake word task
+│   ├── mww_detector.cpp       "Ok Nino" model inference
+│   ├── voice_assist.c         Speech recording and end-of-speech detection
+│   ├── voice_ws_client.c      Voice connection to the server
+│   ├── usb_mic.c, mic_input.c Microphone input and fallback
+│   ├── audio_playback.c       Speaker output
+│   ├── audio_queue.c          Playback queue and priorities
+│   ├── music_stream.c         Music streaming
+│   ├── nino_eye.c, ssd1351.c  Eye animations and display driver
+│   ├── servo_*.c              Servo driver, motion, record and play
+│   ├── face_detect.cpp        On-board face detection
+│   ├── face_tracker.c         Head tracking
+│   ├── touch_sensor.c         Touch input
+│   ├── push_buttons.c         Button input
+│   └── wifi_prov_ble.c        Bluetooth Wi-Fi setup
+├── components/                Audio front end for the wake word model
+├── server/                    Python server
+│   ├── app.py                 Web app and entry point
+│   ├── voice_service.py       Speech-to-text and request routing
+│   ├── llm_service.py         Ollama replies
+│   ├── tts_service.py         Speech output
+│   ├── face_service.py        Face recognition
+│   ├── emotion_service.py     Emotion recognition
+│   ├── memory_service.py      PostgreSQL memory
+│   ├── alarm_service.py       Alarms and reminders
+│   ├── device_discovery.py    Robot discovery
+│   ├── scripts/               Database and Ollama setup
+│   └── test_*.py              Tests
+├── docs/                      Design notes and guides
+├── tools/                     Build helper
+├── ok_nino_v6.*, ok_nino_v7.* Wake word models (the firmware uses v6)
+├── partitions.csv             16 MB flash layout
+└── sdkconfig.defaults*        Default build settings
 ```
 
 ---
 
+## Tests
 
+From the `server` folder, with the virtual environment active:
+
+```bash
+python -m unittest discover -v -p "test_*.py"
+```
+
+---
 
 ## Troubleshooting
 
+<details>
+<summary><b>Nothing happens after "Ok Nino"</b></summary>
 
+- Run `voice status`. The wake word should be `on`, and the voice URL must not be `(not set)`.
+- If the URL is missing, run `voice connect <PC_IP> 8000` using the PC's address.
+- The wake word starts only after the startup greeting finishes.
+- If there is a beep but no reply, allow inbound TCP port **8000** through the PC's firewall.
 
-### Camera & faces
+</details>
 
-- Verify ESP stream: `http://<ESP_IP>/snapshot.jpg`
-- Register varied samples (angles, lighting)
-- Too many false accepts → raise `FACE_MATCH_THRESHOLD` (e.g. `0.45`)
-- Too many rejects → lower it (e.g. `0.38`)
+<details>
+<summary><b>The USB microphone is not used</b></summary>
 
+- `voice status` shows whether the USB microphone or the on-board fallback is active.
+- Use a powered hub on J18 and reconnect the microphone.
+- If it is wired to the GPIO header, enable that option in `menuconfig` and flash again.
 
+</details>
 
-### Voice
+<details>
+<summary><b>No camera picture</b></summary>
 
-- `voice url: "(not set)"` → wake stays disarmed; run `voice connect <PC_LAN_IP> 8000` (PC IP, not board IP)
-- ESP cannot reach PC → confirm firewall allows TCP **8000**; use LAN IP, not a public/unreachable host
-- No wake / weak wake → `voice status`; ReSpeaker should show `addr=… iface=2`, `rx_chunks` increasing, `peak` when speaking
-- `USB 4-mic not ready` → wait for UAC reopen (retry task); confirm GPIO 24/25 + 5V/GND wiring
-- Mic drop during servo + camera → heavy USB load can suspend UAC briefly; firmware defers `uac_host_device_close` off the host callback so the mic can reopen without panic
-- Slow beep after wake → flash latest firmware (beep must not block WakeNet `fetch()`); see USB-4MIC doc
-- `PCM ring full — dropped N bytes` → USB mic still streaming while wake/VAD paused briefly; occasional drops are OK
-- `AFE: Ringbuffer of AFE(FEED) is full` → usually fixed in current firmware (feed paused during beep/VAD)
-- Slow STT → set `ELEVENLABS_API_KEY` or use `--stt-provider whisper`
-- Slow LLM → start GPU Ollama: `bash server/scripts/start_ollama_gpu.sh`
+- Open `http://<ROBOT_IP>/snapshot.jpg`. If that fails, check the camera and the powered USB hub.
+- If it works, check the camera source on the web page or the `--camera-source` option.
 
+</details>
 
+<details>
+<summary><b>Faces are missed or confused</b></summary>
 
-### Wi‑Fi / BLE
+- Register more samples with different angles and lighting.
+- Wrong names: raise `FACE_MATCH_THRESHOLD` slightly.
+- Known people not recognized: lower it slightly.
 
-- No BLE when already provisioned → expected; credentials are in NVS and STA reconnects silently
-- Hear `GO-APP.wav` but no BLE → check ESP-Hosted C6 BT logs (`C6 BLE controller ready`, `NimBLE host started`); see [docs/WIFI_PROVISION.md](docs/WIFI_PROVISION.md)
-- Connected but no `WIFI.wav` / `Hello-home.wav` → flash latest firmware (priority audio stop-flag + provisioned-welcome path)
+</details>
 
+<details>
+<summary><b>Replies are slow</b></summary>
 
+- Check that Ollama is running and using the GPU. On Linux, `server/scripts/start_ollama_gpu.sh` starts a GPU instance.
+- Local Whisper is slow on a CPU. Use a smaller `WHISPER_MODEL`, or set `ELEVENLABS_API_KEY`.
+- `/api/latency-log` shows the time taken by each step.
 
-### Memory
+</details>
 
-- `"memory": { "ready": false }` → set valid `DATABASE_URL`; run `init_memory_db.sh`
+<details>
+<summary><b>Memory is not ready</b></summary>
 
+- Check that PostgreSQL is running and `DATABASE_URL` is correct, then restart the server.
+- Recaps also need a recognized face, so one person's history is not read to another.
 
+</details>
 
-### Hardware
+<details>
+<summary><b>The servos do not move</b></summary>
 
-- Touch fails → check QT2120 on I2C GPIO 7/8
-- Eyes black → verify SSD1351 wiring; boot log should show `SSD1351 ready: 2 panel(s)`
-- U2D2 / camera `ESP_ERR_INVALID_STATE` at boot → often benign while J18 hub enumerates
+- Check the U2D2 adapter, servo power and the IDs (1 = tilt, 2 = pan).
+- `ESP_ERR_INVALID_STATE` during startup can appear while the USB hub is still starting; the firmware retries.
+
+</details>
+
+<details>
+<summary><b>The Windows build fails</b></summary>
+
+- Move the project to a shorter path, then run `idf.py fullclean` and build again.
+- `build-idf.bat build` sets the UTF-8 options needed on some systems.
+- `build.ps1` contains paths for one developer's PC. Edit `$IdfPython` and `$BuildDir` before using it.
+
+</details>
 
 ---
 
+## Security and privacy
 
+- **Use a trusted network only.** Most robot and server endpoints have no authentication. Do not expose ports 80 or 8000 to the internet.
+- **Never commit secrets.** `server/.env` is ignored by Git, but `server/server_config.json` is not, so do not store keys in it.
+- **Treat face data as personal data.** Get consent before registering anyone. Face samples and logs stay in `server/data/`, which Git ignores apart from the models and the example file.
+- **Know what leaves your network.** ElevenLabs receives audio or reply text, and AWS Rekognition receives camera images, when those services are enabled.
+- **Change the default setup password.** The setup access point uses a fixed password in [`main/wifi_config.h`](main/wifi_config.h).
+- **Use a strong database password** instead of the sample one in `.env.example`.
 
-## Related docs
-
-
-| Document                                                           | Contents                                                        |
-| ------------------------------------------------------------------ | --------------------------------------------------------------- |
-| [docs/SYSTEM_OVERVIEW.md](docs/SYSTEM_OVERVIEW.md)                 | Short feature map — voice, vision, emotion, apps, evolution     |
-| [server/README.md](server/README.md)                               | Server modules, setup, tests, API details                       |
-| [docs/VOICE_FACE_REGISTRATION.md](docs/VOICE_FACE_REGISTRATION.md) | Automatic unknown-face → voice name → register                  |
-| [docs/ALARM.md](docs/ALARM.md)                                     | Voice alarm commands, medical flow                              |
-| [docs/SERVO.md](docs/SERVO.md)                                     | Dynamixel wiring, 360 sequence                                  |
-| [docs/WIFI_PROVISION.md](docs/WIFI_PROVISION.md)                   | BLE / soft-AP Wi-Fi setup                                       |
-| [docs/Eye states.md](docs/Eye%20states.md)                         | OLED eye states and triggers                                    |
-| [docs/USB-4MIC-INTEGRATION.md](docs/USB-4MIC-INTEGRATION.md)       | USB 4-mic wiring, wake/VAD flow, dual USB host, troubleshooting |
-| [docs/Integrate-4mic.md](docs/Integrate-4mic.md)                   | Portable `usb_mic` module guide for other ESP-IDF projects      |
-| [docs/TEST_QUESTIONS.md](docs/TEST_QUESTIONS.md)                   | Suggested demo questions                                        |
-
-
-Reference USB wake-word demo: [ESP-P4-UK-Demo / USB-4-mic-wake-word](https://github.com/Sirena-Technologies/ESP-P4-UK-Demo/tree/USB-4-mic-wake-word)
+> [!IMPORTANT]
+> NiNO is a prototype, not a medical device. Do not rely on it as the only reminder for medication.
 
 ---
 
+## Documentation
 
+| Topic | Guide |
+| --- | --- |
+| **Overview** | [Firmware flow](docs/FIRMWARE_FLOW.md) · [Server flow](docs/SERVER_FLOW.md) · [Voice query flow](docs/VOICE_QUERY_FLOW.md) |
+| **Architecture** | [Firmware](docs/FIRMWARE_ARCHITECTURE.md) · [Server](docs/SERVER_ARCHITECTURE.md) |
+| **Server setup** | [Server guide](server/README.md) · [Database](docs/DBP.md) · [Emotion integration](docs/SERVER_INTEGRATION.md) |
+| **Connectivity** | [Wi-Fi provisioning](docs/WIFI_PROVISION.md) · [mDNS](docs/MDns.md) · [Mobile app](docs/MOBILE-APP%20COM.md) · [Multiple robots](docs/multires.md) |
+| **Features** | [Alarms](docs/ALARM.md) · [Voice face registration](docs/VOICE_FACE_REGISTRATION.md) · [Eye states](docs/Eye%20states.md) |
+| **Motion** | [Servos](docs/SERVO.md) · [Face tracking](docs/Track.md) · [Record and play](docs/rec%26play.md) |
+| **Audio** | [USB 4-mic](docs/USB-4MIC-INTEGRATION.md) · [Audio streaming](docs/AUDIO_STREAMING_FLOW.md) |
 
-## Notes
-
-- Touch and priority boot clips (**preempt** / resume) use `audio_queue.c`; server/voice WAV resumes after touch.
-- Voice input is **USB 4-mic only**; ES8311 is speaker output only.
-- Voice WebSocket replies derive eye expression from **reply text** via `eye_expression.py`.
-- Keep `server/server_config.json`, `.env`, and API keys **out of public commits**.
-
+Some design notes in `docs/` describe earlier versions, including the old "Hi ESP" wake word. Where they differ, follow this README and the source code.
