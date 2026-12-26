@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NiNO Camera Face Server</title>
+    <link rel="stylesheet" href="/static/styles.css?v=13" />
+  </head>
+  <body>
+    <header class="site-header">
+      <div class="site-header-inner">
+        <h1>NiNO Camera Face Server</h1>
+        <div class="header-actions">
+          <a class="header-link" href="/actions">Actions</a>
+          <div class="status-pill" id="connectionStatus">Starting...</div>
+        </div>
+      </div>
+    </header>
+
+    <main class="page">
+      <p class="intro">
+        Server-side face detection and recognition. Pulls a local USB camera or
+        ESP32-P4 stream, recognizes registered people, and sends robot responses
+        back.
+      </p>
+
+      <section class="card stream-card">
+        <div class="card-header">
+          <h2>Live Feed</h2>
+          <div class="device-picker">
+            <label for="deviceSelect">Robot</label>
+            <select id="deviceSelect">
+              {% for d in devices %}
+              <option value="{{ d.device_id }}" {% if d.device_id == device_id %}selected{% endif %}>
+                {{ d.display_name or d.device_id }}
+              </option>
+              {% else %}
+              <option value="{{ device_id }}" selected>{{ device_id }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <a id="snapshotLink" href="/snapshot.jpg?device_id={{ device_id }}" target="_blank" rel="noreferrer">Open snapshot</a>
+        </div>
+        <div class="stream-frame">
+          <img id="stream" src="/video_feed?device_id={{ device_id }}" alt="Annotated camera stream" data-device-id="{{ device_id }}" />
+        </div>
+      </section>
+
+      <section class="controls-grid">
+        <div class="card">
+          <h2>Camera Input</h2>
+          <div class="field">
+            <label for="cameraSource">Camera source</label>
+            <input id="cameraSource" value="{{ camera_source }}" />
+          </div>
+          <div class="field">
+            <label for="cameraOrientation">Camera orientation</label>
+            <select id="cameraOrientation">
+              <option value="none">Normal — no rotation</option>
+              <option value="cw90">Rotate 90° clockwise</option>
+              <option value="180">Rotate 180°</option>
+              <option value="ccw90">Rotate 90° counter-clockwise</option>
+            </select>
+          </div>
+          <button id="startCamera" type="button">Start / Restart Stream</button>
+          <p class="hint">
+            Use <code>auto</code> for a local webcam, or
+            <code>http://&lt;P4-IP&gt;/stream</code> for the ESP32-P4. You only need
+            this page (<code>localhost:8000</code>) for video and face recognition.
+          </p>
+        </div>
+
+        <div class="card">
+          <h2>Register Person</h2>
+          <div class="field">
+            <label for="personName">Name</label>
+            <input id="personName" placeholder="Example: Sirena" />
+          </div>
+          <div class="field">
+            <label for="sampleCount">Samples</label>
+            <input id="sampleCount" type="number" min="1" max="80" value="15" />
+          </div>
+          <button id="registerPerson" type="button">Capture Samples and Train</button>
+          <button class="secondary" id="retrain" type="button">Retrain Existing Samples</button>
+          <p class="hint">Keep one face centered while registering.</p>
+        </div>
+
+        <div class="card card-wide">
+          <h2>Alarms &amp; Reminders</h2>
+          <ul id="alarmList" class="alarm-list"></ul>
+          <button class="secondary" id="clearAllAlarms" type="button">
+            Delete all pending
+          </button>
+          <p class="hint">
+            <strong>Board ack:</strong> on ESP serial:
+            <code>voice connect &lt;PC_IP&gt; 8000</code> then
+            <code>voice wake on</code>. After a medical alarm, the board listens
+            for <strong>5 seconds</strong> — say <strong>yes</strong> or
+            <strong>no</strong>. Or use <strong>Yes</strong> /
+            <strong>No</strong> below.
+          </p>
+        </div>
+      </section>
+
+      <section class="card status-card">
+        <div class="card-header">
+          <h2>System Status</h2>
+          <span class="status-label">Live JSON</span>
+        </div>
+        <pre id="statusBox">Loading...</pre>
+      </section>
+    </main>
+
+    <script src="/static/app.js?v=4"></script>
+  </body>
+</html>
